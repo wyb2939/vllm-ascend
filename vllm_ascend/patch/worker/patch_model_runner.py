@@ -4,11 +4,13 @@
 from contextlib import AbstractContextManager
 
 from vllm.config.compilation import CUDAGraphMode
+from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec, get_group_layout
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
@@ -73,7 +75,30 @@ def initialize_kv_cache(
         slot_mapping_enabled.append(kv_cache_group.uses_slot_mapping)
         dcp_sharded.append(kv_cache_group.dcp_sharded)
         sliding_window_reach.append(kv_cache_group.sliding_window_reach)
-        max_num_blocks_per_group.append(kv_cache_group.block_table_width(self.vllm_config, block_table_max_model_len))
+        max_num_blocks = kv_cache_group.block_table_width(self.vllm_config, block_table_max_model_len)
+        # C8-PTH hybrid: get_kv_cache_spec aligns the Mamba checkpoint block to
+        # the attention block so the shared-pool overlay keeps one token range
+        # per block id. In non-align mamba mode the manager's row width
+        # (1 + num_speculative_blocks) implicitly assumed block_size ==
+        # max_model_len (one state slot per REQUEST). With a shrunken
+        # checkpoint block a request accumulates one state block per
+        # checkpoint interval, so the row must cover the whole sequence — the
+        # same width the align mode already uses.
+        mamba_layer_spec = next(
+            (spec for spec in get_group_layout(kv_cache_group).distinct_specs if isinstance(spec, LegacyMambaSpec)),
+            None,
+        )
+        if (
+            mamba_layer_spec is not None
+            and mamba_layer_spec.mamba_cache_mode != "align"
+            and mamba_layer_spec.block_size < block_table_max_model_len
+        ):
+            max_num_blocks = max(
+                max_num_blocks,
+                cdiv(block_table_max_model_len, mamba_layer_spec.block_size)
+                + mamba_layer_spec.num_speculative_blocks,
+            )
+        max_num_blocks_per_group.append(max_num_blocks)
 
     target_attn_layer_names = None
     draft_attn_layer_names = None
