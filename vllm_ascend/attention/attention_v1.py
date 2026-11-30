@@ -2169,11 +2169,12 @@ class AscendC8PerTokenHeadAttentionBackendImpl(AscendC8AttentionBackendImpl):
         # Range/GatherV3/IndexPutV2 trio at ~0.4% of decode per attention
         # layer). Non-contiguous groups (chunked prefill / mixed-length decode)
         # still pass explicit query_rows/output_rows and take the gather path.
-        contiguous = query_rows is None
+        contiguous = query_rows is None and output_rows is None
         num_rows = batch_size * query_len
-        if not contiguous:
-            query_rows = torch.arange((query_offset := 0), query_offset + num_rows, device=query.device)
-            output_rows = torch.arange((output_offset := 0), output_offset + num_rows, device=query.device)
+        # NOTE: when the caller passes explicit rows, use them AS-IS. Never
+        # rebuild aranges here — the grouped callers (mixed-length decode,
+        # chunked prefill sub-batch) pass non-identity spans, and a rebuild
+        # both adds 2 Range kernels and clobbers the caller's rows.
         if query_len == 1:
             # tokens-major (T, N, D) rows are one token per request: (B, N, 1, D).
             query_bnsd = query[:num_rows].unsqueeze(2) if contiguous else query.index_select(0, query_rows).unsqueeze(2)
@@ -2256,6 +2257,22 @@ class AscendC8PerTokenHeadAttentionBackendImpl(AscendC8AttentionBackendImpl):
         by_len: dict[int, list[int]] = {}
         for req, (start, end) in enumerate(zip(starts, actual_q)):
             by_len.setdefault(end - start, []).append(req)
+        if len(by_len) == 1:
+            # Uniform query length across the whole batch: the rows are the
+            # identity permutation (request-major spans), so call the
+            # whole-batch contiguous fast-path instead of building per-request
+            # aranges + cat (2 extra Range kernels + a cat per call).
+            q_len = next(iter(by_len))
+            self._forward_pth_decode_bnsd(
+                query,
+                attn_metadata,
+                output,
+                batch_size,
+                q_len,
+                seq_lens=attn_metadata.seq_lens_list,
+                block_table=attn_metadata.block_tables,
+            )
+            return output
         for q_len in sorted(by_len):
             reqs = by_len[q_len]
             token_rows = torch.cat([torch.arange(starts[req], starts[req] + q_len, device=device) for req in reqs])
