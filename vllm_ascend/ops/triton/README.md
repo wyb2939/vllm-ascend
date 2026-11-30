@@ -99,6 +99,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [batch_invariant/rmsnorm.py](batch_invariant/rmsnorm.py) | Batch-invariant operations |
 | [batch_invariant/softmax.py](batch_invariant/softmax.py) | Batch-invariant operations |
 | [build_window_indices.py](build_window_indices.py) | Model/attention primitive or shared utility |
+| [c8_pth_kv_cache.py](c8_pth_kv_cache.py) | C8 per-token-per-head INT8 KV dequant-to-dense and scale scatter; see [operator documentation](docs/c8_pth_kv_cache.md). |
 | [c2_ring_metadata.py](c2_ring_metadata.py) | Model/attention primitive or shared utility |
 | [compressor/compressor_triton.py](compressor/compressor_triton.py) | Model compression |
 | [compressor/dsv4_compressor.py](compressor/dsv4_compressor.py) | Adapter-aware DeepSeek V4 C4/C128 compression; [operator documentation](docs/dsv4_compressor.md) |
