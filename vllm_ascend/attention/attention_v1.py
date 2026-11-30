@@ -2163,16 +2163,20 @@ class AscendC8PerTokenHeadAttentionBackendImpl(AscendC8AttentionBackendImpl):
         antiquant_args = self._pth_antiquant_args()
         block_table = attn_metadata.block_tables if block_table is None else block_table
         seq_lens = attn_metadata.seq_lens_list if seq_lens is None else seq_lens
-        if query_rows is None:
-            # Leading contiguous slice of the tokens-major query.
-            query_rows = torch.arange(query_offset := 0, query_offset + batch_size * query_len, device=query.device)
-        if output_rows is None:
-            output_rows = torch.arange(
-                (output_offset := 0), output_offset + batch_size * query_len, device=query.device
-            )
+        # Whole contiguous batch (query_rows is None): the leading B*S rows are
+        # already 0..B*S-1, so the arange gather and the row-wise output
+        # scatter below are identity copies. Skip them (profiling showed the
+        # Range/GatherV3/IndexPutV2 trio at ~0.4% of decode per attention
+        # layer). Non-contiguous groups (chunked prefill / mixed-length decode)
+        # still pass explicit query_rows/output_rows and take the gather path.
+        contiguous = query_rows is None
+        num_rows = batch_size * query_len
+        if not contiguous:
+            query_rows = torch.arange((query_offset := 0), query_offset + num_rows, device=query.device)
+            output_rows = torch.arange((output_offset := 0), output_offset + num_rows, device=query.device)
         if query_len == 1:
             # tokens-major (T, N, D) rows are one token per request: (B, N, 1, D).
-            query_bnsd = query.index_select(0, query_rows).unsqueeze(2)
+            query_bnsd = query[:num_rows].unsqueeze(2) if contiguous else query.index_select(0, query_rows).unsqueeze(2)
             attn_output, _ = torch_npu.npu_fused_infer_attention_score(
                 query_bnsd,
                 key,
@@ -2188,16 +2192,18 @@ class AscendC8PerTokenHeadAttentionBackendImpl(AscendC8AttentionBackendImpl):
                 sparse_mode=0,
                 **antiquant_args,
             )
-            output[output_rows] = attn_output.squeeze(2)
+            if contiguous:
+                output[:num_rows] = attn_output.squeeze(2)
+            else:
+                output[output_rows] = attn_output.squeeze(2)
             return output
         # MTP/speculative decode: every request in this group carries the same
         # query length. Gather the group's rows then reshape to (B, N, S, D):
-        # each consecutive S-row block belongs to one request.
-        query_bnsd = (
-            query.index_select(0, query_rows)
-            .view(batch_size, query_len, self.num_heads, self.head_size)
-            .transpose(1, 2)
-        )
+        # each consecutive S-row block belongs to one request. Whole contiguous
+        # batches (query_rows is None) skip the gather — the rows are already
+        # in order.
+        query_src = query[:num_rows] if contiguous else query.index_select(0, query_rows)
+        query_bnsd = query_src.view(batch_size, query_len, self.num_heads, self.head_size).transpose(1, 2)
         attn_output, _ = torch_npu.npu_fused_infer_attention_score(
             query_bnsd,
             key,
@@ -2217,7 +2223,10 @@ class AscendC8PerTokenHeadAttentionBackendImpl(AscendC8AttentionBackendImpl):
         )
         # (B, N, S, D) -> tokens-major (B*S, N, D), scattered back row-wise.
         attn_output = attn_output.transpose(1, 2).reshape(-1, self.num_heads, self.head_size)
-        output[output_rows] = attn_output[: output_rows.shape[0]]
+        if contiguous:
+            output[:num_rows] = attn_output[:num_rows]
+        else:
+            output[output_rows] = attn_output[: output_rows.shape[0]]
         return output
 
     def _forward_pth_decode(self, query: torch.Tensor, attn_metadata: AscendMetadata, output: torch.Tensor):
