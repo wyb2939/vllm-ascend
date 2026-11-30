@@ -2023,6 +2023,27 @@ class AscendC8PerTokenHeadAttentionBackendImpl(AscendC8AttentionBackendImpl):
             self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
         if self.k_scale_cache is None and kv_cache is not None and len(kv_cache) >= 4:
             self.k_scale_cache, self.v_scale_cache = kv_cache[2], kv_cache[3]
+        # Token-major fp32 scale cache (one row per token slot, [slot, H]):
+        # backing for the triton prefill kernels (scatter_kv_scale writes it at
+        # cache-write time; dequant_paged_kv_to_dense reads it for continuing
+        # chunks). The FIA mode-5 decode path keeps reading the head-major
+        # caches above — the two layouts serve different consumers.
+        if self.k_scale_cache is not None and getattr(self, "k_scale_token_major", None) is None:
+            num_blocks, num_kv_heads, block_size = self.k_scale_cache.shape
+            self.k_scale_token_major = torch.zeros(
+                num_blocks * block_size, num_kv_heads, dtype=torch.float32, device=self.k_scale_cache.device
+            )
+            self.v_scale_token_major = torch.zeros(
+                num_blocks * block_size, num_kv_heads, dtype=torch.float32, device=self.k_scale_cache.device
+            )
+
+    def _pth_token_major_scale_rows(self, k_scale: torch.Tensor, v_scale: torch.Tensor, slots: torch.Tensor):
+        """Scatter this step's scales into the token-major cache (one row per
+        token slot), for the triton continuing-chunk dequant."""
+        from vllm_ascend.ops.triton.c8_pth_kv_cache import scatter_kv_scale
+
+        safe_slots = slots.to(torch.long).clamp(min=0)
+        scatter_kv_scale(self.k_scale_token_major, self.v_scale_token_major, safe_slots, k_scale, v_scale)
 
     def _pth_kv_cache_view(self) -> tuple[torch.Tensor, torch.Tensor, int]:
         """FIA's paged INT8 (C8A16) cache layout is (blocks, block_size, H*D)
@@ -2039,61 +2060,75 @@ class AscendC8PerTokenHeadAttentionBackendImpl(AscendC8AttentionBackendImpl):
         value = self.value_cache.view(num_blocks, block_size, -1)  # type: ignore[attr-defined]
         return key, value, block_size
 
-    def _dequant_paged_kv_to_dense_pth(
+    def _dequant_paged_kv_to_dense_triton(
         self,
         block_table: torch.Tensor,
         seq_lens: list[int],
-        target_dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Gather paged INT8 KV (ND layout) and dequantize to dense float.
+        """Triton dequant of paged INT8 KV into dense BF16 for the TND
+        continuing-chunk prefill. Replaces the GatherV3-chain
+        (``_dequant_paged_kv_to_dense_triton``): one kernel handles the page
+        walk, scale lookup and fp32 multiply, with contiguous accesses
+        throughout (the gather version measured 97 GB/s vs ~3200 GB/s).
 
-        Only used by TND prefill calls for continuing chunks: TND does not
-        support KV antiquant, so the per-(token, head) fp32 scales travel as a
-        dense gather + multiply instead of operator in-kernel antiquant params
-        (which are BNSD-only). Returns ``(T, H, D)`` dense K/V.
+        The token-major fp32 scale cache (one row per token slot, [slot, H])
+        reshapes to the (num_blocks, page_size, num_kv_heads) page-major
+        layout this kernel addresses. ``cu_seq_lens`` is built on device from
+        the per-request lengths (no host sync); the dense output buffers are
+        preallocated at the padded capacity and reused across steps — the TND
+        attention consumes exactly ``actual_seq_lengths_kv`` rows.
         """
+        from vllm_ascend.ops.triton.c8_pth_kv_cache import dequant_paged_kv_to_dense
+
         batch_size = block_table.shape[0]
-        num_blocks_per_seq = block_table.shape[1]
-        _, block_size, _, head_size_v = self.value_cache.shape  # type: ignore[attr-defined]
+        _, block_size, _, _ = self.key_cache.shape  # type: ignore[attr-defined]
+        head_size_v = self.value_cache.shape[-1]  # type: ignore[attr-defined]
         if head_size_v != self.head_size:
             raise NotImplementedError(
                 "C8 per-token-head KV cache requires matching K/V head dims; "
                 f"got head_size={self.head_size}, V head dim={head_size_v}."
             )
-        max_tokens_padded = num_blocks_per_seq * block_size
+        # Device cu_seq_lens: [0, len0, len0+len1, ..., total].
+        seq_lens_t = torch.tensor(seq_lens, dtype=torch.int32, device=block_table.device)
+        cu_seq_lens = torch.zeros(batch_size + 1, dtype=torch.int32, device=block_table.device)
+        torch.cumsum(seq_lens_t, dim=0, out=cu_seq_lens[1:])
 
-        flat_ids = block_table.reshape(-1)
-        # ND gather: (batch*blocks, block, H, D) -> (batch, max_tokens, H, D).
-        # The V head dim comes from the bound cache's own shape (the base
-        # impl has no head_size_v attribute).
-        gathered_k = self.key_cache[flat_ids].view(batch_size, max_tokens_padded, self.num_kv_heads, self.head_size)
-        gathered_v = self.value_cache[flat_ids].view(batch_size, max_tokens_padded, self.num_kv_heads, head_size_v)
+        max_tokens_padded = block_table.shape[1] * block_size
+        total_capacity = batch_size * max_tokens_padded
+        out_key, out_value = self._pth_dense_kv_buffers(total_capacity)
+        block_table_i32 = block_table.to(torch.int32)
 
-        seq_lens_t = torch.tensor(seq_lens, dtype=torch.long, device=flat_ids.device)
-        positions = torch.arange(max_tokens_padded, dtype=torch.long, device=flat_ids.device)
-        valid_mask = positions.unsqueeze(0) < seq_lens_t.unsqueeze(1)
-        total_valid = int(valid_mask.sum().item())
-
-        dense_k = gathered_k.view(-1, self.num_kv_heads, self.head_size)[valid_mask.reshape(-1)][:total_valid]
-        dense_v = gathered_v.view(-1, self.num_kv_heads, head_size_v)[valid_mask.reshape(-1)][:total_valid]
-
-        # Dense K rows follow request-major order: token t of request b sits
-        # at row b * max_tokens_padded + t, and its scale lives in the paged
-        # cache at [block_table[b, t // block_size], :, t % block_size] —
-        # the page walk must go through the block table, NOT through the
-        # request index (dim 0 is the cache block id) or the raw global
-        # position (dim 2 is the in-block offset).
-        row_requests = (
-            torch.arange(batch_size, device=flat_ids.device).unsqueeze(1).expand(-1, max_tokens_padded)[valid_mask]
+        dequant_paged_kv_to_dense(
+            self.key_cache,
+            self.value_cache,
+            self.k_scale_token_major.view(
+                self.k_scale_token_major.shape[0] // block_size, block_size, self.k_scale_token_major.shape[1]
+            ),
+            self.v_scale_token_major.view(
+                self.v_scale_token_major.shape[0] // block_size, block_size, self.v_scale_token_major.shape[1]
+            ),
+            block_table_i32,
+            cu_seq_lens,
+            out_key,
+            out_value,
+            batch_size,
         )
-        row_slots = positions.unsqueeze(0).expand(batch_size, -1)[valid_mask]
-        row_block_ids = block_table[row_requests, row_slots // block_size]
-        row_offsets = row_slots % block_size
-        token_heads = self.k_scale_cache[row_block_ids, :, row_offsets].to(target_dtype).unsqueeze(-1)  # (rows, H, 1)
-        dense_k = dense_k.to(target_dtype) * token_heads
-        value_heads = self.v_scale_cache[row_block_ids, :, row_offsets].to(target_dtype).unsqueeze(-1)
-        dense_v = dense_v.to(target_dtype) * value_heads
-        return dense_k, dense_v
+        # The TND attention reads exactly sum(seq_lens) rows; slice on device
+        # with the cumsum so no host sync is needed.
+        return out_key[:total_capacity], out_value[:total_capacity], cu_seq_lens
+
+    def _pth_dense_kv_buffers(self, capacity: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Preallocated dense BF16 K/V output buffers for the triton dequant,
+        reused across steps (graph-safe: the triton grid depends only on the
+        buffer capacity)."""
+        buffers = getattr(self, "_pth_dense_kv_bufs", None)
+        if buffers is None or buffers[0].shape[0] < capacity:
+            num_kv_heads = self.k_scale_cache.shape[1]
+            device = self.k_scale_cache.device
+            out_key = torch.zeros(capacity, num_kv_heads, self.head_size, dtype=torch.bfloat16, device=device)
+            out_value = torch.zeros(capacity, num_kv_heads, self.head_size, dtype=torch.bfloat16, device=device)
+            self._pth_dense_kv_bufs = (out_key, out_value)
+        return self._pth_dense_kv_bufs
 
     def _quantize_kv_per_token_head(
         self, key: torch.Tensor, value: torch.Tensor, num_tokens: int
@@ -2394,7 +2429,7 @@ class AscendC8PerTokenHeadAttentionBackendImpl(AscendC8AttentionBackendImpl):
         - PrefillCacheHit / continuing chunks (``seq_len > q_len``): forward
           leaves float K/V unset because the context extends into the paged
           cache — gather the paged INT8 cache and dequantize to dense float
-          first (``_dequant_paged_kv_to_dense_pth``).
+          first (``_dequant_paged_kv_to_dense_triton``).
         """
         num_tokens = int(attn_metadata.actual_seq_lengths_q[-1])  # type: ignore[index]
         query = query[:num_tokens]
@@ -2414,14 +2449,15 @@ class AscendC8PerTokenHeadAttentionBackendImpl(AscendC8AttentionBackendImpl):
             block_size = self.k_scale_cache.shape[2]
             actual_seq_lengths_kv = attn_metadata.actual_seq_lengths_q
         else:
-            key, value = self._dequant_paged_kv_to_dense_pth(
+            key, value, cu_seq_lens = self._dequant_paged_kv_to_dense_triton(
                 attn_metadata.block_tables,
                 attn_metadata.seq_lens_list,
-                query.dtype,
             )
             block_table = None
             block_size = self.k_scale_cache.shape[2]
-            actual_seq_lengths_kv = attn_metadata.seq_lens_list
+            # Device cumsum: the TND attention consumes exactly sum(seq_lens)
+            # dense rows without a host sync.
+            actual_seq_lengths_kv = cu_seq_lens[1:]
 
         if block_table is None:
             key = key.contiguous()
@@ -2516,10 +2552,14 @@ class AscendC8PerTokenHeadAttentionBackendImpl(AscendC8AttentionBackendImpl):
                 # dense float — dropping it here would attend to only this
                 # chunk's rows and corrupt the output (the 1664-threshold
                 # garbled-output bug).
+                # Continuing chunk: gather + dequantize the full history via
+                # the triton kernel (one kernel: page walk + scale lookup +
+                # fp32 multiply, contiguous accesses — replaces the
+                # GatherV3-chain that measured 97 GB/s).
                 prefill_bt = attn_metadata.block_tables[num_decodes:]
                 prefill_sl = attn_metadata.seq_lens_list[num_decodes:]
-                prefill_k, prefill_v = self._dequant_paged_kv_to_dense_pth(prefill_bt, prefill_sl, query.dtype)
-                prefill_seq_kvlen = torch.tensor(prefill_sl, dtype=torch.int32).cumsum(dim=0)
+                prefill_k, prefill_v, cu_seq = self._dequant_paged_kv_to_dense_triton(prefill_bt, prefill_sl)
+                prefill_seq_kvlen = cu_seq[1:]
 
             prefill_out, _ = torch_npu.npu_fused_infer_attention_score(
                 query=prefill_q,
@@ -2758,6 +2798,13 @@ class AscendC8PerTokenHeadAttentionBackendImpl(AscendC8AttentionBackendImpl):
             )
             query, key, value, _ = self._reshape_and_cache(query, k_int8, v_int8, kv_cache, attn_metadata, output)
             self._scatter_pth_scale_caches(k_scale, v_scale, attn_metadata)
+            if self.k_scale_token_major is not None:
+                # Token-major fp32 scales for the triton continuing-chunk
+                # dequant (one row per token slot, [slot, H]) — coalesced
+                # ascending-prefill scatter, one kernel for K+V scales.
+                self._pth_token_major_scale_rows(
+                    k_scale, v_scale, attn_metadata.slot_mapping[: attn_metadata.num_actual_tokens]
+                )
 
         # pooling models run bidirectional encoder attention on the float K/V
         # (they have no paged KV cache to read).
