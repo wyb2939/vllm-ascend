@@ -113,6 +113,7 @@ def _dequant_paged_kv_kernel(
     BLOCK_D: tl.constexpr,
     DIM_EXACT: tl.constexpr,
     WIDE_INDEX: tl.constexpr,
+    HEAD_MAJOR_SCALE: tl.constexpr,
 ):
     seq = tl.program_id(1)
     # The host sizes the grid's request axis from the batch, which is frozen at
@@ -178,7 +179,14 @@ def _dequant_paged_kv_kernel(
                     tile_live = live[:, None] & (dim < HEAD_SIZE)[None, :]
 
                 k_q = tl.load(key_cache_ptr + (src_base + r0 * HEAD_SIZE) + off, mask=tile_live, other=0)
-                k_s = tl.load(k_scale_cache_ptr + (scale_base + r0) + row, mask=live, other=0.0)
+                row_in_page = r0 + row
+                if HEAD_MAJOR_SCALE:
+                    scale_offset = (
+                        scale_base + (row_in_page % NUM_KV_HEADS) * PAGE_SIZE + row_in_page // NUM_KV_HEADS
+                    )
+                else:
+                    scale_offset = scale_base + row_in_page
+                k_s = tl.load(k_scale_cache_ptr + scale_offset, mask=live, other=0.0)
                 # fp32 throughout: bf16 keeps 8 mantissa bits, so rounding the
                 # scale first would cost about as much accuracy as INT8 storage
                 # already does.
@@ -199,7 +207,7 @@ def _dequant_paged_kv_kernel(
                     tile_live = live[:, None] & (dim < HEAD_SIZE)[None, :]
 
                 v_q = tl.load(value_cache_ptr + (src_base + r0 * HEAD_SIZE) + off, mask=tile_live, other=0)
-                v_s = tl.load(v_scale_cache_ptr + (scale_base + r0) + row, mask=live, other=0.0)
+                v_s = tl.load(v_scale_cache_ptr + scale_offset, mask=live, other=0.0)
                 v_out = v_q.to(tl.float32) * v_s[:, None]
                 tl.store(
                     out_value_ptr + (dst_base + r0 * HEAD_SIZE) + off,
@@ -270,6 +278,8 @@ def dequant_paged_kv_to_dense(
     batch: int,
     block_t: int | None = None,
     multibuffer: bool = False,
+    *,
+    head_major_scale: bool = False,
 ) -> None:
     """Dequantize ``cu_seq_lens[batch]`` paged INT8 KV rows into dense BF16.
 
@@ -311,7 +321,8 @@ def dequant_paged_kv_to_dense(
     assert k_scale_cache.dtype == torch.float32 and v_scale_cache.dtype == torch.float32, (
         f"expected fp32 scale caches, got {k_scale_cache.dtype}/{v_scale_cache.dtype}"
     )
-    assert k_scale_cache.shape[:3] == (num_blocks, page_size, num_kv_heads), (
+    scale_shape = (num_blocks, num_kv_heads, page_size) if head_major_scale else (num_blocks, page_size, num_kv_heads)
+    assert k_scale_cache.shape == scale_shape, (
         f"scale cache {tuple(k_scale_cache.shape)} does not share the slot space of "
         f"the KV cache {tuple(key_cache.shape)}"
     )
@@ -372,6 +383,7 @@ def dequant_paged_kv_to_dense(
         # the tile is exactly one run of BLOCK_R * HEAD_SIZE elements.
         DIM_EXACT=head_size == triton.next_power_of_2(head_size),
         WIDE_INDEX=max(key_cache.numel(), out_key.numel()) > 0x7FFFFFFF,
+        HEAD_MAJOR_SCALE=head_major_scale,
         multibuffer=multibuffer,
     )
 
@@ -446,6 +458,8 @@ def _scatter_kv_scale_kernel(
     k_dst_stride0, v_dst_stride0, k_upd_stride0, v_upd_stride0,
     BLOCK_T: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    NUM_SLOTS: tl.constexpr,
 ):
     """k_dst[slot[t], h] = k_upd[t, h] AND v_dst[slot[t], h] = v_upd[t, h].
 
@@ -459,10 +473,22 @@ def _scatter_kv_scale_kernel(
     mask_h = h < num_kv_heads
     mask = mask_t[:, None] & mask_h[None, :]
     slots = tl.load(slot_ptr + t, mask=mask_t, other=0).to(tl.int64)
+    if PAGE_SIZE:
+        mask = mask & ((slots >= 0) & (slots < NUM_SLOTS))[:, None]
+        offset = (
+            (slots[:, None] // PAGE_SIZE) * num_kv_heads * PAGE_SIZE
+            + h[None, :] * PAGE_SIZE
+            + slots[:, None] % PAGE_SIZE
+        )
+        k_offset = offset
+        v_offset = offset
+    else:
+        k_offset = slots[:, None] * k_dst_stride0 + h[None, :]
+        v_offset = slots[:, None] * v_dst_stride0 + h[None, :]
     k_u = tl.load(k_upd_ptr + t[:, None] * k_upd_stride0 + h[None, :], mask=mask, other=0.0)
     v_u = tl.load(v_upd_ptr + t[:, None] * v_upd_stride0 + h[None, :], mask=mask, other=0.0)
-    tl.store(k_dst_ptr + slots[:, None] * k_dst_stride0 + h[None, :], k_u, mask=mask)
-    tl.store(v_dst_ptr + slots[:, None] * v_dst_stride0 + h[None, :], v_u, mask=mask)
+    tl.store(k_dst_ptr + k_offset, k_u, mask=mask)
+    tl.store(v_dst_ptr + v_offset, v_u, mask=mask)
 
 
 def scatter_kv_scale(
@@ -471,6 +497,8 @@ def scatter_kv_scale(
     slots: torch.Tensor,
     k_update: torch.Tensor,
     v_update: torch.Tensor,
+    *,
+    head_major_scale: bool = False,
 ) -> None:
     """Scatter K and V scales into their caches by slot in one kernel.
 
@@ -481,6 +509,13 @@ def scatter_kv_scale(
     num_tokens, num_kv_heads = k_update.shape
     if num_tokens == 0:
         return
+    page_size = 0
+    num_slots = 0
+    if head_major_scale:
+        blocks, heads, page_size = k_dst.shape
+        assert heads == num_kv_heads and v_dst.shape == k_dst.shape
+        assert k_dst.is_contiguous() and v_dst.is_contiguous()
+        num_slots = blocks * page_size
     BLOCK_T = 128
     BLOCK_H = max(1, triton.next_power_of_2(num_kv_heads))
     _scatter_kv_scale_kernel[(triton.cdiv(num_tokens, BLOCK_T),)](
@@ -488,5 +523,6 @@ def scatter_kv_scale(
         num_tokens, num_kv_heads,
         k_dst.stride(0), v_dst.stride(0), k_update.stride(0), v_update.stride(0),
         BLOCK_T=BLOCK_T, BLOCK_H=BLOCK_H,
+        PAGE_SIZE=page_size, NUM_SLOTS=num_slots,
         num_warps=4,
     )
