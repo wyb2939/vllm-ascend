@@ -207,7 +207,16 @@ def _dequant_paged_kv_kernel(
                     tile_live = live[:, None] & (dim < HEAD_SIZE)[None, :]
 
                 v_q = tl.load(value_cache_ptr + (src_base + r0 * HEAD_SIZE) + off, mask=tile_live, other=0)
-                v_s = tl.load(v_scale_cache_ptr + scale_offset, mask=live, other=0.0)
+                # Recompute the scale offset here: the K loop's `scale_offset` is
+                # a different Triton scope and is not visible in this loop.
+                v_row_in_page = r0 + row
+                if HEAD_MAJOR_SCALE:
+                    v_scale_offset = (
+                        scale_base + (v_row_in_page % NUM_KV_HEADS) * PAGE_SIZE + v_row_in_page // NUM_KV_HEADS
+                    )
+                else:
+                    v_scale_offset = scale_base + v_row_in_page
+                v_s = tl.load(v_scale_cache_ptr + v_scale_offset, mask=live, other=0.0)
                 v_out = v_q.to(tl.float32) * v_s[:, None]
                 tl.store(
                     out_value_ptr + (dst_base + r0 * HEAD_SIZE) + off,
