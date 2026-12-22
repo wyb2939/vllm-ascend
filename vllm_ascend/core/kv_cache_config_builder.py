@@ -29,10 +29,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheSpec,
-<<<<<<< HEAD
     KVCacheTensor,
-=======
->>>>>>> 7c0d93679 (PD混合部署，支持新算子)
     MambaSpec,
     MLAAttentionSpec,
 )
@@ -115,8 +112,7 @@ from vllm_ascend.models.step5.cache_config import (
 )
 from vllm_ascend.platform import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
-<<<<<<< HEAD
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import is_c8_pth_kv_quant, vllm_version_is
 
 
 @dataclass
@@ -228,9 +224,6 @@ def _plan_shared_backing(
     )
     groups[1].backing_layers = backing
     return groups
-=======
-from vllm_ascend.utils import is_c8_pth_kv_quant
->>>>>>> 7c0d93679 (PD混合部署，支持新算子)
 
 
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
@@ -414,20 +407,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return tq_cache.pool_bytes_per_block(kv_cache_groups)
         if _is_deepseek_v4_groups(kv_cache_groups) or _has_deepseek_v4_layout(kv_cache_groups):
             return _deepseek_v4_pool_bytes_per_block(kv_cache_groups)
-<<<<<<< HEAD
         hy4_bytes = get_hy4_kv_cache_bytes_per_block(vllm_config, native_groups)
         if hy4_bytes is not None:
             return hy4_bytes
-        return super()._get_pool_bytes_per_block(vllm_config, native_groups)
-
-
-def _apply_hisparse_ascendstore_admission(vllm_config, groups):
-    if vllm_config.attention_config.hisparse_config is None:
-        return groups
-    transfer_config = vllm_config.kv_transfer_config
-    if transfer_config is None or not transfer_config.has_connector("AscendStoreConnector"):
-        return groups
-=======
         # C8-PTH hybrid: the full-attn group gets its own device backing
         # (section-major layout cannot join the block-outer tile overlay the
         # mamba group uses — see _allocate_kv_cache), so the attention group
@@ -444,7 +426,40 @@ def _apply_hisparse_ascendstore_admission(vllm_config, groups):
                 else:
                     attn_cost += group_cost
             return attn_cost + mamba_cost
-        return super()._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
+        return super()._get_pool_bytes_per_block(vllm_config, native_groups)
+
+
+def _apply_hisparse_ascendstore_admission(vllm_config, groups):
+    if vllm_config.attention_config.hisparse_config is None:
+        return groups
+    transfer_config = vllm_config.kv_transfer_config
+    if transfer_config is None or not transfer_config.has_connector("AscendStoreConnector"):
+        return groups
+
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
+    else:
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
+
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
+        AscendStoreHiSparseResidentManager,
+        AscendStoreHiSparseResidentSpec,
+    )
+
+    for i, group in enumerate(groups):
+        if group.manager_cls is HiSparseDeviceManager:
+            resident_specs = {
+                name: AscendStoreHiSparseResidentSpec(
+                    **{field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
+                )
+                for name, spec in group.kv_cache_specs.items()
+            }
+            groups[i] = replace(
+                group,
+                kv_cache_specs=resident_specs,
+                manager_config=AscendStoreHiSparseResidentManager.config(),
+            )
+    return groups
 
 
 def _group_first_spec(group: KVCacheGroupSpec) -> KVCacheSpec:
@@ -480,37 +495,6 @@ def _is_c8_pth_hybrid_groups(kv_cache_groups: list[KVCacheGroupSpec]) -> bool:
         for group in kv_cache_groups
     ]
     return any(type(spec) is MambaSpec for spec in specs) and len({type(spec) for spec in specs}) > 1
-
-
-def _page_sizes(spec: UniformTypeKVCacheSpecs) -> set[int]:
-    """Distinct page sizes across a group's cache specs."""
-    return {s.page_size_bytes for s in spec.kv_cache_specs.values()}
->>>>>>> 7c0d93679 (PD混合部署，支持新算子)
-
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
-    else:
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
-
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
-        AscendStoreHiSparseResidentManager,
-        AscendStoreHiSparseResidentSpec,
-    )
-
-    for i, group in enumerate(groups):
-        if group.manager_cls is HiSparseDeviceManager:
-            resident_specs = {
-                name: AscendStoreHiSparseResidentSpec(
-                    **{field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
-                )
-                for name, spec in group.kv_cache_specs.items()
-            }
-            groups[i] = replace(
-                group,
-                kv_cache_specs=resident_specs,
-                manager_config=AscendStoreHiSparseResidentManager.config(),
-            )
-    return groups
 
 
 def _annotate_dspark_groups(groups, layer_configs):
