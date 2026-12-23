@@ -1,0 +1,35 @@
+diff --git a/vllm/platforms/interface.py b/vllm/platforms/interface.py
+index 09a3a47..021071e 100644
+--- a/vllm/platforms/interface.py
++++ b/vllm/platforms/interface.py
+@@ -136,6 +136,14 @@ class DeviceCapability(NamedTuple):
+         return self.major * 10 + self.minor
+ 
+ 
++def _is_c8_pth_hybrid(vllm_config) -> bool:
++    try:
++        from vllm_ascend.utils import is_c8_pth_kv_quant
++        return bool(is_c8_pth_kv_quant(vllm_config))
++    except Exception:
++        return False
++
++
+ class Platform:
+     _enum: PlatformEnum
+     device_name: str
+@@ -825,6 +833,14 @@ class Platform:
+         pre_block_size = cache_config.block_size
+         if model_config.is_hybrid:
+             cls._align_hybrid_block_size(vllm_config, backend_classes[0])
++            # C8-PTH: upstream hybrid alignment inflates block to ~896 from halved
++            # per-token attention bytes, causing OOM/fragmentation. Clamp BOTH the
++            # attention and mamba block size to 512 and drop the 896-based mamba
++            # page padding so block lcm stays 512 (not lcm(512,896)=3584).
++            if _is_c8_pth_hybrid(vllm_config) and cache_config.block_size > 512:
++                cache_config.block_size = 512
++                cache_config.mamba_block_size = 512
++                cache_config.mamba_page_size_padded = None
+ 
+         # Phase 3: Align block/page sizes when multiple KV dtypes share the
+         # block pool (e.g. nvfp4 primary + unquantized skip layers).
+

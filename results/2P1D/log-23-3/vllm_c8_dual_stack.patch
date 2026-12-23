@@ -1,0 +1,33 @@
+diff --git a/vllm/platforms/interface.py b/vllm/platforms/interface.py
+index 021071e..d91e4f2 100644
+--- a/vllm/platforms/interface.py
++++ b/vllm/platforms/interface.py
+@@ -833,14 +833,22 @@ class Platform:
+         pre_block_size = cache_config.block_size
+         if model_config.is_hybrid:
+             cls._align_hybrid_block_size(vllm_config, backend_classes[0])
+-            # C8-PTH: upstream hybrid alignment inflates block to ~896 from halved
+-            # per-token attention bytes, causing OOM/fragmentation. Clamp BOTH the
+-            # attention and mamba block size to 512 and drop the 896-based mamba
+-            # page padding so block lcm stays 512 (not lcm(512,896)=3584).
+-            if _is_c8_pth_hybrid(vllm_config) and cache_config.block_size > 512:
+-                cache_config.block_size = 512
+-                cache_config.mamba_block_size = 512
++            # Dual-stack layout for C8-PTH hybrid:
++            # - Stack A (Full-Attention): fine-grained 128-token INT8 blocks (zero tail waste)
++            # - Stack B (Mamba/GDN): coarse 4096-token blocks (8x less Mamba state memory
++            #   than 512-token blocks, cleanly divisible by 128 and chunked prefill size)
++            if _is_c8_pth_hybrid(vllm_config):
++                cache_config.block_size = 128
++                cache_config.mamba_block_size = 4096
+                 cache_config.mamba_page_size_padded = None
++            # Decode-only PD consumers never run prefill; skip prefill cudagraph
++            # capture to save ~2.5 GiB NPU graph workspace for KV cache.
++            kv_cfg = vllm_config.kv_transfer_config
++            comp_cfg = vllm_config.compilation_config
++            if kv_cfg is not None and kv_cfg.is_kv_consumer and comp_cfg is not None:
++                comp_cfg.prefill_cudagraph_capture_token_sizes = []
++                comp_cfg.max_prefill_cudagraph_capture_tokens = 0
+ 
+         # Phase 3: Align block/page sizes when multiple KV dtypes share the
+         # block pool (e.g. nvfp4 primary + unquantized skip layers).

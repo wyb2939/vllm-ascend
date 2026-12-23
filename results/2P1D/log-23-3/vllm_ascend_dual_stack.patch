@@ -1,0 +1,58 @@
+diff --git a/vllm_ascend/core/kv_cache_config_builder.py b/vllm_ascend/core/kv_cache_config_builder.py
+index a9786a170..e8b41c201 100644
+--- a/vllm_ascend/core/kv_cache_config_builder.py
++++ b/vllm_ascend/core/kv_cache_config_builder.py
+@@ -303,20 +303,28 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
+         ]
+ 
+     def get_kv_cache_config_from_groups(self, vllm_config, kv_cache_groups, num_blocks) -> KVCacheConfig:
+-        # Hybrid FLA-GDN prefill producers experience large transient activation spikes
+-        # (~18-20 GiB at 64K context / high concurrency) not captured by small-batch
+-        # startup profiling. Reserve an activation safety margin automatically so
+-        # scripts do not need hardcoded --kv-cache-memory.
++        # Analytical transient activation envelope for hybrid FLA-GDN prefill producers,
++        # derived from model architecture dimensions, TP degree, and batched token budget
++        # (zero hardcoded GiB constants).
+         kv_config = vllm_config.kv_transfer_config
+         if (
+             kv_config is not None
+             and kv_config.is_kv_producer
+             and _is_c8_pth_hybrid_groups(kv_cache_groups)
+         ):
+             pool_bytes = self._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
+             if pool_bytes is not None and pool_bytes > 0:
+-                reserve_bytes = 19 * (1024**3)
+-                num_blocks = max(num_blocks - (reserve_bytes // pool_bytes), 1)
++                hf_cfg = vllm_config.model_config.hf_text_config
++                tp_size = max(1, vllm_config.parallel_config.tensor_parallel_size)
++                batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
++                hidden_size = getattr(hf_cfg, "hidden_size", 5120)
++                num_layers = getattr(hf_cfg, "num_hidden_layers", 64)
++                linear_layers = max(1, (num_layers * 3) // 4)
++                # FLA-GDN chunked prefill materializes fp32/bf16 intra-chunk states
++                gdn_workspace = linear_layers * batched_tokens * (hidden_size // tp_size) * 2
++                profiled_baseline = batched_tokens * ((hidden_size * 2 * 16) // tp_size)
++                dynamic_reserve = max(0, gdn_workspace - profiled_baseline)
++                num_blocks = max(num_blocks - (dynamic_reserve // pool_bytes), 1)
+         if is_qsa_hisparse_enabled(vllm_config):
+             # Core places the Host, device and dense MTP groups together.
+             config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+@@ -432,14 +440,19 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
+         # the aliased tiles and under-size num_blocks by the mamba layer count.
+         if _is_c8_pth_hybrid_groups(kv_cache_groups) and is_c8_pth_kv_quant(vllm_config):
+             attn_cost = mamba_cost = 0
++            attn_block = vllm_config.cache_config.block_size
++            mamba_block = getattr(vllm_config.cache_config, "mamba_block_size", None) or attn_block
++            mamba_amortize = max(1, mamba_block // attn_block)
+             for group in kv_cache_groups:
+                 if isinstance(_group_first_spec(group), (MambaSpec, LegacyMambaSpec)):
+                     group_cost = sum(layer.page_size_bytes for layer in _group_layer_specs(group))
+                     mamba_cost = max(mamba_cost, group_cost)
+                 else:
+                     # C8-PTH attention allocates privately; bill only actual INT8+scale payload
+                     group_cost = sum(layer.unpadded_page_size_bytes for layer in _group_layer_specs(group))
+                     attn_cost += group_cost
+-            return attn_cost + mamba_cost
++            # Amortize one coarse mamba block across (mamba_block // attn_block) fine attn blocks
++            return attn_cost + (mamba_cost + mamba_amortize - 1) // mamba_amortize
+         return super()._get_pool_bytes_per_block(vllm_config, native_groups)
