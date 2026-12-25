@@ -3046,28 +3046,45 @@ index a9e272191..ad33b8d9a 100644
      target_attn_layer_names = None
      draft_attn_layer_names = None
 diff --git a/vllm_ascend/platform.py b/vllm_ascend/platform.py
-index 90321dbf8..ef8314203 100644
+index 90321dbf8..34ca7371e 100644
 --- a/vllm_ascend/platform.py
 +++ b/vllm_ascend/platform.py
-@@ -807,6 +807,17 @@ class NPUPlatform(Platform):
+@@ -807,6 +807,34 @@ class NPUPlatform(Platform):
  
          super().update_block_size_for_backend(vllm_config)
  
-+        # C8-PTH hybrid: upstream hybrid alignment inflates block to ~896 from
-+        # halved per-token attention bytes, causing fragmentation. Clamp BOTH the
-+        # attention and mamba block size to 512 and drop the 896-based mamba page
-+        # padding so block lcm stays 512 (not lcm(512, 896) = 3584).
++        # C8-PTH hybrid: the mamba hook aligns block size so the attention page
++        # covers the mamba-state page (here ~896). A fixed 512 clamp is the WORST
++        # regime -- the per-block mamba-state page (a large, block-independent
++        # cost) is then spread over the fewest tokens, inflating bytes/token. Pick
++        # the largest kernel-aligned block that still divides max_model_len and is
++        # not larger than the naturally-aligned block: it keeps the KV block table
++        # free of a partial tail (no wasted per-request blocks) while amortising
++        # the mamba page over as many tokens as possible. Derived entirely from the
++        # model geometry, so it adapts to any model / max_model_len / concurrency.
 +        from vllm_ascend.utils import is_c8_pth_kv_quant
 +
-+        if is_c8_pth_kv_quant(vllm_config) and cache_config.block_size > 512:
-+            cache_config.block_size = 512
-+            cache_config.mamba_block_size = 512
++        if is_c8_pth_kv_quant(vllm_config):
++            natural_block = cache_config.block_size  # aligned by the mamba hook
++            max_len = vllm_config.model_config.max_model_len
++            align = 128
++            chosen = None
++            cand = natural_block - (natural_block % align)
++            while cand >= align:
++                if max_len % cand == 0:
++                    chosen = cand
++                    break
++                cand -= align
++            if chosen is None:
++                chosen = natural_block
++            cache_config.block_size = chosen
++            cache_config.mamba_block_size = chosen
 +            cache_config.mamba_page_size_padded = None
 +
      @classmethod
      def _validate_indexer_pp_config(cls, vllm_config: VllmConfig) -> None:
          pp_size = vllm_config.parallel_config.pipeline_parallel_size
-@@ -936,6 +947,13 @@ class NPUPlatform(Platform):
+@@ -936,6 +964,13 @@ class NPUPlatform(Platform):
              compile_backend=cls.get_compile_backend(),
              enable_shared_expert_dp=ascend_config.enable_shared_expert_dp,
          )
